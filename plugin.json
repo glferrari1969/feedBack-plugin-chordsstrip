@@ -1,0 +1,9 @@
+{
+  "id": "chordsstrip",
+  "name": "Chords Strip",
+  "version": "1.1.1",
+  "private": false,
+  "description": "Displays synchronized chord diagrams above the note highway during playback.",
+  "category": "practice",
+  "script": "screen.js"
+}
