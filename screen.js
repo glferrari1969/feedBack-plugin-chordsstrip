@@ -24,6 +24,8 @@ let _chButton = null;
 let _chCanvas = null;
 let _chCtx = null;
 let _chDismissBtn = null;
+let _chSummaryBtn = null;
+let _chSummaryPanel = null;
 let _chAnimationId = null;
 let _chDrawErrorLogged = false;
 let _chResizeListenerInstalled = false;
@@ -41,6 +43,8 @@ const _chSplitEnabled = _chState.splitEnabled || (_chState.splitEnabled = {});
 const AHEAD = 3;
 const BEHIND = 0.3;
 const HIT_LINE_FRAC = 0.10;
+const CHORD_CARD_BASE_TO_HEIGHT = 0.9;
+const CHORD_CARD_HORIZONTAL_FRAME = 16;
 const CHORD_CANVAS_BG = 'rgba(6,10,18,0.5)';
 const CHORD_CANVAS_RADIUS = 12;
 const CHORD_CANVAS_BORDER = 'rgba(232,192,64,0.78)';
@@ -55,6 +59,15 @@ const CHORD_DISMISS_STYLE =
     'position:absolute;right:8px;display:flex;align-items:center;justify-content:center;' +
     'background:rgba(8,8,16,0.85);border:1px solid rgba(100,100,130,0.5);' +
     'border-radius:4px;color:#aaa;cursor:pointer;pointer-events:auto;';
+const CHORD_SUMMARY_BUTTON_STYLE =
+    'position:absolute;right:40px;display:flex;align-items:center;justify-content:center;' +
+    'padding:0 9px;background:rgba(8,8,16,0.9);border:1px solid rgba(232,192,64,0.52);' +
+    'border-radius:6px;color:#f3e5b0;cursor:pointer;pointer-events:auto;font-size:11px;font-weight:600;';
+const CHORD_SUMMARY_PANEL_STYLE =
+    'position:absolute;right:8px;min-width:220px;max-width:min(420px,calc(100% - 16px));' +
+    'background:rgba(7,12,20,0.97);border:1px solid rgba(232,192,64,0.46);border-radius:10px;' +
+    'box-shadow:0 12px 32px rgba(0,0,0,0.42);padding:10px;z-index:22;pointer-events:auto;' +
+    'display:none;overflow:auto;';
 
 /**
  * Convert a chord timestamp into an x coordinate on the overlay timeline.
@@ -627,6 +640,475 @@ function _chElementVisible(el) {
     return !!(el && el.style.display !== 'none' && el.offsetParent !== null);
 }
 
+function _chCollectChordSummary(highwayApi) {
+    const chords = typeof highwayApi?.getChords === 'function'
+        ? highwayApi.getChords()
+        : (typeof highwayApi?.getFilteredChords === 'function' ? highwayApi.getFilteredChords() : []);
+    const chordTemplates = typeof highwayApi?.getChordTemplates === 'function'
+        ? highwayApi.getChordTemplates() : [];
+
+    if (!Array.isArray(chords) || !chords.length || !chordTemplates) return [];
+
+    const fallbackStrings = Math.max(4, resolveStringCount(highwayApi));
+    const counts = new Map();
+    for (const chord of chords) {
+        if (!chord) continue;
+        const tpl = chordTemplates[chord.id] ?? chordTemplates[Number(chord.id)];
+        const name = (tpl && typeof tpl.name === 'string' && tpl.name.trim())
+            ? tpl.name.trim()
+            : `Chord ${chord.id}`;
+        const key = tpl ? ('tpl:' + String(chord.id)) : ('name:' + name);
+        if (!counts.has(key)) {
+            const frets = Array.isArray(tpl?.frets) ? tpl.frets.slice() : [];
+            const fingers = Array.isArray(tpl?.fingers) ? tpl.fingers.slice() : [];
+            counts.set(key, {
+                name,
+                count: 0,
+                frets,
+                fingers,
+                stringCount: Math.max(4, frets.length || fallbackStrings),
+            });
+        }
+        counts.get(key).count += 1;
+    }
+
+    return Array.from(counts.values())
+        .sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name));
+}
+
+function _chRenderSummaryDiagram(canvas, item, inverted) {
+    if (!canvas || !item) return;
+    const cssW = 118;
+    // Keep the same card proportion used by the live strip cards:
+    // outerWidth = (boxHeight * CHORD_CARD_BASE_TO_HEIGHT) + CHORD_CARD_HORIZONTAL_FRAME
+    const cssH = Math.max(84, Math.round((cssW - CHORD_CARD_HORIZONTAL_FRAME) / CHORD_CARD_BASE_TO_HEIGHT));
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(cssW * dpr));
+    canvas.height = Math.max(1, Math.floor(cssH * dpr));
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.style.borderRadius = '8px';
+    canvas.style.flex = '0 0 auto';
+    canvas.style.border = '1px solid rgba(255,255,255,0.1)';
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    const frets = item.frets && item.frets.length
+        ? item.frets
+        : Array.from({ length: item.stringCount || 6 }, () => -1);
+    drawChordDiagramStyle(
+        ctx,
+        0,
+        0,
+        cssW,
+        cssH,
+        item.name,
+        frets,
+        item.fingers || [],
+        Math.max(4, item.stringCount || frets.length || 6),
+        !!inverted,
+        1,
+    );
+}
+
+function _chEscapeHtml(value) {
+    return String(value == null ? '' : value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function _chEncodePathForApi(path) {
+    if (!path || typeof path !== 'string') return '';
+    return path
+        .split('/')
+        .map((part) => encodeURIComponent(part))
+        .join('/');
+}
+
+function _chSummaryBaseMeta(highwayApi) {
+    const songInfo = typeof highwayApi?.getSongInfo === 'function'
+        ? highwayApi.getSongInfo()
+        : null;
+    const currentSong = window.feedBack && window.feedBack.currentSong
+        ? window.feedBack.currentSong
+        : null;
+
+    const arrangement = songInfo && typeof songInfo.arrangement === 'string' && songInfo.arrangement.trim()
+        ? songInfo.arrangement.trim()
+        : (currentSong && typeof currentSong.arrangement === 'string' && currentSong.arrangement.trim()
+            ? currentSong.arrangement.trim()
+            : 'Arrangiamento corrente');
+
+    let tuning = '';
+    if (Array.isArray(songInfo?.tuning) && songInfo.tuning.length) {
+        if (typeof window.displayTuningName === 'function') {
+            try {
+                tuning = String(window.displayTuningName(null, songInfo.tuning) || '').trim();
+            } catch (_) {
+                tuning = '';
+            }
+        }
+        if (!tuning) tuning = 'Custom Tuning';
+    }
+
+    return {
+        filename: currentSong && typeof currentSong.filename === 'string' ? currentSong.filename : '',
+        title: songInfo && typeof songInfo.title === 'string' && songInfo.title.trim()
+            ? songInfo.title.trim()
+            : (currentSong && currentSong.title ? String(currentSong.title).trim() : ''),
+        artist: songInfo && typeof songInfo.artist === 'string' && songInfo.artist.trim()
+            ? songInfo.artist.trim()
+            : (currentSong && currentSong.artist ? String(currentSong.artist).trim() : ''),
+        album: '',
+        year: '',
+        arrangement,
+        tuning,
+    };
+}
+
+async function _chResolveSummaryMeta(highwayApi) {
+    const base = _chSummaryBaseMeta(highwayApi);
+    const encoded = _chEncodePathForApi(base.filename);
+    if (!encoded) return base;
+
+    try {
+        const res = await fetch('/api/song/' + encoded, { cache: 'no-store' });
+        if (!res.ok) return base;
+        const meta = await res.json();
+        const album = meta && meta.album != null ? String(meta.album).trim() : '';
+        const year = meta && meta.year != null ? String(meta.year).trim() : '';
+        const title = meta && meta.title != null ? String(meta.title).trim() : '';
+        const artist = meta && meta.artist != null ? String(meta.artist).trim() : '';
+        return {
+            ...base,
+            title: title || base.title,
+            artist: artist || base.artist,
+            album: album || '',
+            year: year || '',
+        };
+    } catch (_) {
+        return base;
+    }
+}
+
+function _chSummaryDiagramDataUrl(item, inverted) {
+    const cssW = 118;
+    const cssH = Math.max(84, Math.round((cssW - CHORD_CARD_HORIZONTAL_FRAME) / CHORD_CARD_BASE_TO_HEIGHT));
+    const canvas = document.createElement('canvas');
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.floor(cssW * dpr));
+    canvas.height = Math.max(1, Math.floor(cssH * dpr));
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return '';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const frets = item && item.frets && item.frets.length
+        ? item.frets
+        : Array.from({ length: (item && item.stringCount) || 6 }, () => -1);
+    const stringCount = Math.max(4, (item && item.stringCount) || frets.length || 6);
+    const COLS = Math.max(1, Math.min(stringCount, 12));
+    const ROWS = 4;
+    const getStrIdx = (col) => (inverted ? COLS - 1 - col : col);
+
+    const playedFrets = frets.filter((f) => typeof f === 'number' && f > 0);
+    const minFret = playedFrets.length ? Math.min(...playedFrets) : 1;
+    const maxFret = playedFrets.length ? Math.max(...playedFrets) : 1;
+    const startFret = maxFret <= 4 ? 1 : Math.max(1, minFret);
+    const firstPos = startFret === 1;
+
+    const padX = 14;
+    const padTop = 10;
+    const padBottom = 9;
+    const markerLane = 12;
+    const fretLabelW = firstPos ? 0 : 18;
+    const gridX = padX + fretLabelW;
+    const gridW = Math.max(1, cssW - gridX - padX);
+    const gridY = padTop + markerLane;
+    const gridH = Math.max(1, cssH - gridY - padBottom);
+    const cellX = gridW / Math.max(1, COLS - 1);
+    const cellY = gridH / ROWS;
+
+    ctx.strokeStyle = '#111111';
+    for (let col = 0; col < COLS; col++) {
+        const x = gridX + col * cellX;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(x + 0.5, gridY);
+        ctx.lineTo(x + 0.5, gridY + gridH);
+        ctx.stroke();
+    }
+    for (let row = 0; row <= ROWS; row++) {
+        const y = gridY + row * cellY;
+        ctx.lineWidth = row === 0 && firstPos ? 3 : 1;
+        ctx.beginPath();
+        ctx.moveTo(gridX, y + 0.5);
+        ctx.lineTo(gridX + gridW, y + 0.5);
+        ctx.stroke();
+    }
+
+    if (!firstPos) {
+        ctx.fillStyle = '#111111';
+        ctx.font = '11px sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(String(startFret) + 'fr', 3, gridY + cellY * 0.5);
+    }
+
+    const markerY = gridY - 6;
+    const dotR = Math.max(2, Math.min(cellX, cellY) * 0.2);
+    for (let col = 0; col < COLS; col++) {
+        const f = frets[getStrIdx(col)] ?? -1;
+        const x = gridX + col * cellX;
+        if (f < 0) {
+            const r = Math.max(2, dotR * 0.9);
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.moveTo(x - r, markerY - r);
+            ctx.lineTo(x + r, markerY + r);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(x + r, markerY - r);
+            ctx.lineTo(x - r, markerY + r);
+            ctx.stroke();
+            continue;
+        }
+        if (f === 0) {
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.arc(x, markerY, Math.max(2, dotR * 0.85), 0, Math.PI * 2);
+            ctx.stroke();
+            continue;
+        }
+        const row = f - startFret;
+        if (row < 0 || row >= ROWS) continue;
+        const y = gridY + row * cellY + cellY * 0.5;
+        ctx.fillStyle = '#111111';
+        ctx.beginPath();
+        ctx.arc(x, y, dotR, 0, Math.PI * 2);
+        ctx.fill();
+    }
+
+    ctx.strokeStyle = '#111111';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0.5, 0.5, cssW - 1, cssH - 1);
+    return canvas.toDataURL('image/png');
+}
+
+function _chWaitForPrintImages(printWin, timeoutMs = 2000) {
+    return new Promise((resolve) => {
+        if (!printWin || !printWin.document) {
+            resolve();
+            return;
+        }
+        const imgs = Array.from(printWin.document.images || []);
+        if (!imgs.length) {
+            resolve();
+            return;
+        }
+
+        let done = false;
+        let pending = imgs.length;
+        let timer = null;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            if (timer != null) window.clearTimeout(timer);
+            resolve();
+        };
+        const settleOne = () => {
+            pending -= 1;
+            if (pending <= 0) finish();
+        };
+
+        timer = window.setTimeout(finish, Math.max(300, timeoutMs));
+        for (const img of imgs) {
+            if (img.complete) {
+                settleOne();
+                continue;
+            }
+            img.addEventListener('load', settleOne, { once: true });
+            img.addEventListener('error', settleOne, { once: true });
+        }
+    });
+}
+
+async function _chPrintSummary(highwayApi, rows) {
+    const printWin = window.open('', '_blank');
+    if (!printWin) return;
+
+    printWin.document.write('<!doctype html><html><head><meta charset="utf-8"><title>Chords Summary</title></head><body></body></html>');
+    printWin.document.close();
+
+    const meta = await _chResolveSummaryMeta(highwayApi);
+    const safeTitle = _chEscapeHtml(meta.title || 'Titolo sconosciuto');
+    const safeArtist = _chEscapeHtml(meta.artist || '-');
+    const arrangementLabel = String(meta.arrangement || 'Arrangiamento corrente').trim();
+    const tuningLabel = String(meta.tuning || '').trim();
+    const arrAndTuning = [arrangementLabel, tuningLabel].filter(Boolean).join(' · ');
+    const safeArrangementLine = _chEscapeHtml(arrAndTuning || arrangementLabel);
+    const album = meta.album ? String(meta.album).trim() : '';
+    const year = meta.year ? String(meta.year).trim() : '';
+    const albumYear = [album, year].filter(Boolean).join(' · ');
+    const safeAlbumYear = _chEscapeHtml(albumYear || '-');
+    const inverted = typeof highwayApi?.getInverted === 'function' ? highwayApi.getInverted() : false;
+
+    const cardsHtml = rows.map((item) => {
+        const name = String(item.name || '').trim();
+        const safeName = _chEscapeHtml(name);
+        const imgUrl = _chSummaryDiagramDataUrl({ ...item, name }, inverted);
+        return (
+            '<div class="ch-card">' +
+                '<div class="name">' + safeName + '</div>' +
+                '<img src="' + imgUrl + '" alt="' + safeName + '" />' +
+            '</div>'
+        );
+    }).join('');
+
+    const html =
+        '<!doctype html>' +
+        '<html><head><meta charset="utf-8"><title>Chords Summary</title>' +
+        '<style>' +
+        'body{font-family:Segoe UI,Arial,sans-serif;color:#111;margin:24px;}' +
+        '.hdr{text-align:center;}' +
+        '.hdr h1{font-size:34px;line-height:1.1;margin:0;font-weight:800;text-align:center;}' +
+        '.hdr .artist{font-size:24px;line-height:1.2;margin-top:6px;font-weight:600;}' +
+        '.hdr .album{font-size:18px;line-height:1.2;margin-top:6px;color:#333;}' +
+        '.hdr .arr{font-size:16px;line-height:1.2;margin-top:6px;color:#444;}' +
+        '.cards{margin-top:18px;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;}' +
+        '.ch-card{display:flex;flex-direction:column;align-items:center;break-inside:avoid;page-break-inside:avoid;}' +
+        '.ch-card .name{font-size:14px;line-height:1.2;font-weight:700;margin:0 0 4px 0;text-align:center;}' +
+        '.ch-card img{display:block;width:118px;height:auto;}' +
+        '@media print{body{margin:10mm;} .cards{gap:8px;}}' +
+        '</style></head><body>' +
+        '<div class="hdr">' +
+            '<h1>' + safeTitle + '</h1>' +
+            '<div class="artist">' + safeArtist + '</div>' +
+            '<div class="album">' + safeAlbumYear + '</div>' +
+            '<div class="arr">' + safeArrangementLine + '</div>' +
+        '</div>' +
+        '<div class="cards">' + cardsHtml + '</div>' +
+        '</body></html>';
+
+    printWin.document.open();
+    printWin.document.write(html);
+    printWin.document.close();
+    await _chWaitForPrintImages(printWin, 2200);
+    try { printWin.focus(); } catch (_) { /* no-op */ }
+    printWin.print();
+}
+
+function _chRenderSummaryPanel(panel, highwayApi) {
+    if (!panel) return;
+    panel.replaceChildren();
+
+    const titleRow = document.createElement('div');
+    titleRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;';
+
+    const title = document.createElement('div');
+    title.textContent = 'Chords Summary';
+    title.style.cssText = 'font-size:14px;font-weight:700;color:#f4d791;line-height:1.2;';
+
+    const printBtn = document.createElement('button');
+    printBtn.type = 'button';
+    printBtn.textContent = 'Print';
+    printBtn.style.cssText =
+        'padding:3px 8px;border-radius:6px;cursor:pointer;font-size:11px;font-weight:600;' +
+        'background:rgba(232,192,64,0.16);color:#f3e5b0;border:1px solid rgba(232,192,64,0.34);';
+
+    const songInfo = typeof highwayApi?.getSongInfo === 'function'
+        ? highwayApi.getSongInfo()
+        : null;
+    const arrangement = songInfo && typeof songInfo.arrangement === 'string' && songInfo.arrangement.trim()
+        ? songInfo.arrangement.trim()
+        : 'Arrangiamento corrente';
+
+    const subtitle = document.createElement('div');
+    subtitle.textContent = arrangement;
+    subtitle.style.cssText = 'margin-top:2px;font-size:11px;color:#9ca3af;';
+
+    const rows = _chCollectChordSummary(highwayApi);
+    const listWrap = document.createElement('div');
+    listWrap.style.cssText =
+        'margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;';
+
+    if (!rows.length) {
+        const empty = document.createElement('div');
+        empty.textContent = 'Nessun accordo disponibile per questo arrangiamento.';
+        empty.style.cssText = 'font-size:12px;color:#9ca3af;';
+        listWrap.appendChild(empty);
+    } else {
+        const inverted = typeof highwayApi?.getInverted === 'function'
+            ? highwayApi.getInverted()
+            : false;
+
+        for (const item of rows) {
+            const row = document.createElement('div');
+            row.style.cssText =
+                'display:flex;align-items:flex-start;justify-content:space-between;gap:10px;' +
+                'padding:6px;border:1px solid rgba(255,255,255,0.08);border-radius:6px;' +
+                'background:rgba(255,255,255,0.02);';
+
+            const displayName = String(item.name || '').trim();
+
+            const diagram = document.createElement('canvas');
+            _chRenderSummaryDiagram(diagram, { ...item, name: displayName }, inverted);
+
+            const info = document.createElement('div');
+            info.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 auto;';
+
+            const chordName = document.createElement('span');
+            chordName.textContent = displayName;
+            chordName.style.cssText = 'font-size:12px;color:#e5e7eb;font-weight:600;';
+
+            const badge = document.createElement('span');
+            badge.textContent = String(item.count);
+            badge.style.cssText =
+                'font-size:11px;color:#f3e5b0;background:rgba(232,192,64,0.16);width:max-content;' +
+                'border:1px solid rgba(232,192,64,0.34);border-radius:999px;padding:1px 7px;';
+
+            info.appendChild(chordName);
+            info.appendChild(badge);
+
+            row.appendChild(diagram);
+            row.appendChild(info);
+            listWrap.appendChild(row);
+        }
+    }
+
+    printBtn.onclick = () => {
+        if (!rows.length) return;
+        void _chPrintSummary(highwayApi, rows);
+    };
+
+    titleRow.appendChild(title);
+    titleRow.appendChild(printBtn);
+
+    panel.appendChild(titleRow);
+    panel.appendChild(subtitle);
+    panel.appendChild(listWrap);
+}
+
+function _chToggleSummaryPanel(panel, highwayApi) {
+    if (!panel) return;
+    const isOpen = panel.style.display !== 'none';
+    if (isOpen) {
+        panel.style.display = 'none';
+        return;
+    }
+
+    _chRenderSummaryPanel(panel, highwayApi);
+    panel.style.display = 'block';
+}
+
 function _chCreateOverlaySurface({
     host,
     before = null,
@@ -638,6 +1120,13 @@ function _chCreateOverlaySurface({
     dismissSize = 24,
     dismissFontSize = 12,
     onDismiss,
+    summaryId = '',
+    summaryZ = 21,
+    summaryHeight = 24,
+    summaryFontSize = 11,
+    summaryPanelId = '',
+    summaryPanelZ = 22,
+    onSummaryToggle = null,
 }) {
     const canvas = document.createElement('canvas');
     if (canvasId) canvas.id = canvasId;
@@ -656,20 +1145,44 @@ function _chCreateOverlaySurface({
         'font-size:' + dismissFontSize + 'px;';
     dismissBtn.onclick = onDismiss;
 
+    let summaryBtn = null;
+    let summaryPanel = null;
+    if (typeof onSummaryToggle === 'function') {
+        summaryBtn = document.createElement('button');
+        if (summaryId) summaryBtn.id = summaryId;
+        summaryBtn.type = 'button';
+        summaryBtn.textContent = 'Summary';
+        summaryBtn.title = 'Show chords summary';
+        summaryBtn.style.cssText =
+            CHORD_SUMMARY_BUTTON_STYLE +
+            'z-index:' + summaryZ + ';height:' + summaryHeight + 'px;font-size:' + summaryFontSize + 'px;';
+
+        summaryPanel = document.createElement('div');
+        if (summaryPanelId) summaryPanel.id = summaryPanelId;
+        summaryPanel.style.cssText = CHORD_SUMMARY_PANEL_STYLE + 'z-index:' + summaryPanelZ + ';';
+
+        summaryBtn.onclick = () => onSummaryToggle(summaryPanel);
+    }
+
     const attach = (el) => {
+        if (!el) return;
         if (before && before.parentNode === host) host.insertBefore(el, before);
         else host.appendChild(el);
     };
     attach(canvas);
     attach(dismissBtn);
+    attach(summaryBtn);
+    attach(summaryPanel);
 
-    return { canvas, dismissBtn, ctx: canvas.getContext('2d') };
+    return { canvas, dismissBtn, summaryBtn, summaryPanel, ctx: canvas.getContext('2d') };
 }
 
 function _chRemoveOverlaySurface(surface) {
     if (!surface) return;
     if (surface.canvas) surface.canvas.remove();
     if (surface.dismissBtn) surface.dismissBtn.remove();
+    if (surface.summaryBtn) surface.summaryBtn.remove();
+    if (surface.summaryPanel) surface.summaryPanel.remove();
 }
 
 function _chHighwayRenderScale(highwayApi) {
@@ -775,6 +1288,8 @@ function _chResizeSurface({
     canvas,
     ctx,
     dismissBtn,
+    summaryBtn = null,
+    summaryPanel = null,
     minHeight,
     heightFactor,
     dismissOffset,
@@ -809,6 +1324,14 @@ function _chResizeSurface({
 
     if (dismissBtn) {
         dismissBtn.style.bottom = Math.max(controlsH + 4, controlsH + cssHeight - dismissOffset) + 'px';
+    }
+    if (summaryBtn) {
+        summaryBtn.style.bottom = Math.max(controlsH + 4, controlsH + cssHeight - dismissOffset) + 'px';
+    }
+    if (summaryPanel) {
+        summaryPanel.style.bottom = (controlsH + cssHeight + 8) + 'px';
+        const maxPanelH = Math.max(120, Math.floor((host.clientHeight || 0) - controlsH - cssHeight - 16));
+        summaryPanel.style.maxHeight = maxPanelH + 'px';
     }
 }
 
@@ -1179,10 +1702,19 @@ function _chCreateCanvas() {
         dismissSize: 24,
         dismissFontSize: 12,
         onDismiss: () => _chSetEnabled(false),
+        summaryId: 'btn-chords-summary',
+        summaryZ: 21,
+        summaryHeight: 24,
+        summaryFontSize: 11,
+        summaryPanelId: 'chords-summary-panel',
+        summaryPanelZ: 22,
+        onSummaryToggle: (panel) => _chToggleSummaryPanel(panel, window.highway),
     });
 
     _chCanvas = surface.canvas;
     _chDismissBtn = surface.dismissBtn;
+    _chSummaryBtn = surface.summaryBtn;
+    _chSummaryPanel = surface.summaryPanel;
     _chCtx = surface.ctx;
     _chResize();
     _chEnsureAnimationLoop();
@@ -1197,10 +1729,17 @@ function _chRemoveCanvas() {
         _chAnimationId = null;
     }
     const shouldRelease = !!_chCanvas;
-    _chRemoveOverlaySurface({ canvas: _chCanvas, dismissBtn: _chDismissBtn });
+    _chRemoveOverlaySurface({
+        canvas: _chCanvas,
+        dismissBtn: _chDismissBtn,
+        summaryBtn: _chSummaryBtn,
+        summaryPanel: _chSummaryPanel,
+    });
     _chCanvas = null;
     _chCtx = null;
     _chDismissBtn = null;
+    _chSummaryBtn = null;
+    _chSummaryPanel = null;
     if (shouldRelease) {
         _chReleaseReservedLayout(window.highway, document.getElementById('highway'));
     }
@@ -1262,6 +1801,8 @@ function _chRemovePanelCanvas(inst) {
     inst.canvas = null;
     inst.ctx = null;
     inst.dismissBtn = null;
+    inst.summaryBtn = null;
+    inst.summaryPanel = null;
     if (shouldRelease) {
         _chReleaseReservedLayout(highwayApi, highwayCanvas);
     }
@@ -1303,10 +1844,17 @@ function _chCreatePanelCanvas(inst) {
         dismissSize: 22,
         dismissFontSize: 11,
         onDismiss: () => _chSetPanelEnabled(inst, false),
+        summaryZ: 8,
+        summaryHeight: 22,
+        summaryFontSize: 10,
+        summaryPanelZ: 9,
+        onSummaryToggle: (panel) => _chToggleSummaryPanel(panel, inst.highwayApi),
     });
 
     inst.canvas = surface.canvas;
     inst.dismissBtn = surface.dismissBtn;
+    inst.summaryBtn = surface.summaryBtn;
+    inst.summaryPanel = surface.summaryPanel;
     inst.ctx = surface.ctx;
     inst.drawErrorLogged = false;
     _chResizePanel(inst);
@@ -1323,6 +1871,8 @@ function _chResizePanel(inst) {
         canvas: inst.canvas,
         ctx: inst.ctx,
         dismissBtn: inst.dismissBtn,
+        summaryBtn: inst.summaryBtn,
+        summaryPanel: inst.summaryPanel,
         minHeight: 70,
         heightFactor: 0.18,
         dismissOffset: 28,
@@ -1361,6 +1911,8 @@ function _chSyncPanelTargets() {
                 canvas: null,
                 ctx: null,
                 dismissBtn: null,
+                summaryBtn: null,
+                summaryPanel: null,
                 drawHook: null,
                 drawHookHighway: null,
                 drawErrorLogged: false,
@@ -1421,6 +1973,8 @@ function _chResize() {
         canvas: _chCanvas,
         ctx: _chCtx,
         dismissBtn: _chDismissBtn,
+        summaryBtn: _chSummaryBtn,
+        summaryPanel: _chSummaryPanel,
         minHeight: 120,
         heightFactor: 0.15,
         dismissOffset: 30,
@@ -1702,8 +2256,8 @@ function drawChordBoxes(chordCtx, chordCanvas, chords, chordTemplates, now, high
     // Cards that do not fit yet remain clipped beyond the edge and enter the
     // canvas naturally as their timestamps approach.
     const gap = 7;
-    const baseDiagramWidth = Math.max(88, Math.min(W * 0.32, boxHeight * 0.9));
-    const outerWidth = baseDiagramWidth + 16;
+    const baseDiagramWidth = Math.max(88, Math.min(W * 0.32, boxHeight * CHORD_CARD_BASE_TO_HEIGHT));
+    const outerWidth = baseDiagramWidth + CHORD_CARD_HORIZONTAL_FRAME;
 
     active.displayCenter = hitX;
     active.boxLeft = active.displayCenter - outerWidth / 2;
