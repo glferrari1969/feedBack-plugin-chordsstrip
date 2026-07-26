@@ -10,6 +10,7 @@ const _chState = window.__feedbackChordsStrip || (window.__feedbackChordsStrip =
 if (typeof _chState.cleanup === 'function') {
     _chState.cleanup();
 }
+const _chImplToken = {};
 
 const CHORDS_STRIP_STORAGE_KEY = 'chordsstrip.enabled';
 let _chEnabled = (() => {
@@ -31,14 +32,35 @@ let _chDrawErrorLogged = false;
 let _chResizeListenerInstalled = false;
 let _chSyncQueueTimer = null;
 let _chSplitInstances = new Map();
-let _chDrawHookHighway = null;
 let _chCanvasReplacedHandler = null;
+let _chHighwayVisibilityHandler = null;
 let _chScreenChangedHandler = null;
 let _chSongReadyHandler = null;
 let _chReserveResizeReentry = false;
+let _chBootListener = null;
+let _chActiveScreenId = typeof document.querySelector === 'function'
+    ? (document.querySelector('.screen.active')?.id || null)
+    : null;
+let _chMainCssWidth = 0;
+let _chMainCssHeight = 0;
+let _chMainHighwayCanvas = null;
+let _chPlayerPositionRestore = null;
 
 const _chHighwaysByCanvas = _chState.highwaysByCanvas || (_chState.highwaysByCanvas = new Map());
 const _chSplitEnabled = _chState.splitEnabled || (_chState.splitEnabled = {});
+const _chVisibilityByCanvas = new Map();
+const _chMainScratch = {
+    clear: true,
+    visible: [],
+    unique: [],
+    candidates: [],
+    upcoming: [],
+    itemPool: [],
+};
+const _chMainErrorState = {
+    get logged() { return _chDrawErrorLogged; },
+    set logged(value) { _chDrawErrorLogged = value; },
+};
 
 const AHEAD = 3;
 const BEHIND = 0.3;
@@ -52,7 +74,6 @@ const CHORD_CANVAS_BORDER_WIDTH = 2;
 const CHORD_CANVAS_CONTENT_INSET = 6;
 const TIMELINE_MIN_HEIGHT = 26;
 const TIMELINE_MAX_HEIGHT = 46;
-const _chApiWrapToken = {};
 const CHORD_CANVAS_STYLE =
     'position:absolute;left:0;right:0;pointer-events:none;box-sizing:border-box;';
 const CHORD_DISMISS_STYLE =
@@ -93,6 +114,19 @@ function lowerBoundTime(items, target) {
     return lo;
 }
 
+function lowerBoundBeatTime(items, target) {
+    let lo = 0;
+    let hi = Array.isArray(items) ? items.length : 0;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        const item = items[mid];
+        const t = typeof item?.time === 'number' ? item.time : item?.t;
+        if (typeof t === 'number' && t < target) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 /**
  * Draw a beat-based timeline that uses the same time projection as the chord
  * cards. Measure starts are emphasized and chord events get a diamond marker.
@@ -119,9 +153,10 @@ function drawChordTimeline(ctx, width, height, timelineHeight, beats, chords, no
     ctx.stroke();
 
     if (Array.isArray(beats)) {
-        for (const beat of beats) {
+        for (let i = lowerBoundBeatTime(beats, tMin); i < beats.length; i++) {
+            const beat = beats[i];
             const beatTime = typeof beat?.time === 'number' ? beat.time : beat?.t;
-            if (typeof beatTime !== 'number' || beatTime < tMin) continue;
+            if (typeof beatTime !== 'number') continue;
             if (beatTime > tMax) break;
             const x = timeX(beatTime, now, width);
             const measureStart = Number.isInteger(beat.measure) && beat.measure >= 0;
@@ -206,6 +241,12 @@ function roundRect(ctx, x, y, width, height, radius) {
  * Resolve the active arrangement's string count, falling back to standard guitar.
  */
 function resolveStringCount(highwayApi = window.highway) {
+    if (highwayApi && typeof highwayApi.getStringCount === 'function') {
+        try {
+            const count = Number(highwayApi.getStringCount());
+            if (Number.isInteger(count) && count > 0) return count;
+        } catch (_) { /* fall through to compatibility data */ }
+    }
     const songInfo = highwayApi && typeof highwayApi.getSongInfo === 'function'
         ? highwayApi.getSongInfo() : null;
     return Array.isArray(songInfo?.tuning) && songInfo.tuning.length > 0
@@ -213,16 +254,40 @@ function resolveStringCount(highwayApi = window.highway) {
         : 6;
 }
 
+function resolveStringMirror(highwayApi = window.highway) {
+    let inverted = false;
+    let lefty = false;
+    try {
+        inverted = typeof highwayApi?.getInverted === 'function'
+            ? !!highwayApi.getInverted()
+            : false;
+    } catch (_) { /* use default */ }
+    try {
+        lefty = typeof highwayApi?.getLefty === 'function'
+            ? !!highwayApi.getLefty()
+            : false;
+    } catch (_) { /* use default */ }
+    // Both settings reverse the horizontal string order. When both are on,
+    // the two mirrors cancel, matching the active highway transform.
+    return inverted !== lefty;
+}
+
 /**
  * Draw one compact chord diagram card, including title, nut/fret grid,
  * open/muted markers, fretted dots, finger labels, and a barre hint.
  */
-function drawChordDiagramStyle(ctx, x, y, width, height, chordName, frets, fingers, stringCount, inverted, opacity = 1) {
+function drawChordDiagramStyle(ctx, x, y, width, height, chordName, frets, fingers, stringCount, mirrored, opacity = 1) {
     const COLS = Math.max(1, Math.min(stringCount, 12));
     const ROWS = 4;
-    const playedFrets = frets.filter(f => typeof f === 'number' && f > 0);
-    const minFret = playedFrets.length > 0 ? Math.min(...playedFrets) : 1;
-    const maxFret = playedFrets.length > 0 ? Math.max(...playedFrets) : 1;
+    let minFret = Infinity;
+    let maxFret = -Infinity;
+    for (const fret of frets) {
+        if (typeof fret !== 'number' || fret <= 0) continue;
+        if (fret < minFret) minFret = fret;
+        if (fret > maxFret) maxFret = fret;
+    }
+    if (!Number.isFinite(minFret)) minFret = 1;
+    if (!Number.isFinite(maxFret)) maxFret = 1;
     const displayStartFret = maxFret <= 4 ? 1 : Math.max(1, minFret);
     const isFirstPos = displayStartFret === 1;
 
@@ -314,7 +379,7 @@ function drawChordDiagramStyle(ctx, x, y, width, height, chordName, frets, finge
     }
 
     for (let col = 0; col < COLS; col++) {
-        const strIdx = inverted ? (COLS - 1 - col) : col;
+        const strIdx = mirrored ? (COLS - 1 - col) : col;
         const t = COLS > 1 ? strIdx / (COLS - 1) : 1;
         ctx.lineWidth = Math.max(0.5, CELL * (0.05 + t * 0.10));
         ctx.strokeStyle = 'rgba(255,255,255,0.3)';
@@ -324,36 +389,38 @@ function drawChordDiagramStyle(ctx, x, y, width, height, chordName, frets, finge
         ctx.stroke();
     }
 
-    const getStrIdx = col => inverted ? (COLS - 1 - col) : col;
-    const startFretCols = [];
+    const getStrIdx = col => mirrored ? (COLS - 1 - col) : col;
+    let firstStartFretCol = -1;
+    let lastStartFretCol = -1;
+    let currentRunStart = -1;
+    let currentRunLength = 0;
+    let bestRunStart = -1;
+    let bestRunLength = 0;
     for (let col = 0; col < COLS; col++) {
-        if (frets[getStrIdx(col)] === displayStartFret) startFretCols.push(col);
-    }
-    const longestConsecutiveRun = (arr) => {
-        let bestStart = 0, bestLen = 0;
-        let curStart = 0, curLen = 0;
-        for (let i = 0; i < arr.length; i++) {
-            if (i === 0 || arr[i] !== arr[i - 1] + 1) {
-                curStart = i;
-                curLen = 1;
-            } else {
-                curLen += 1;
-            }
-            if (curLen > bestLen) {
-                bestLen = curLen;
-                bestStart = curStart;
-            }
+        if (frets[getStrIdx(col)] !== displayStartFret) {
+            currentRunLength = 0;
+            continue;
         }
-        return { start: bestStart, len: bestLen };
-    };
-    const barreRun = longestConsecutiveRun(startFretCols);
-    let hasBarreArc = barreRun.len >= 2;
-    let barreMinCol = hasBarreArc ? startFretCols[barreRun.start] : -1;
-    let barreMaxCol = hasBarreArc ? startFretCols[barreRun.start + barreRun.len - 1] : -1;
+        if (firstStartFretCol < 0) firstStartFretCol = col;
+        lastStartFretCol = col;
+        if (currentRunLength === 0) {
+            currentRunStart = col;
+            currentRunLength = 1;
+        } else {
+            currentRunLength += 1;
+        }
+        if (currentRunLength > bestRunLength) {
+            bestRunStart = currentRunStart;
+            bestRunLength = currentRunLength;
+        }
+    }
+    let hasBarreArc = bestRunLength >= 2;
+    let barreMinCol = hasBarreArc ? bestRunStart : -1;
+    let barreMaxCol = hasBarreArc ? bestRunStart + bestRunLength - 1 : -1;
     const MIN_BARRE_SPAN = Math.min(COLS - 1, 4);
-    if (startFretCols.length >= 2) {
-        const minC = startFretCols[0];
-        const maxC = startFretCols[startFretCols.length - 1];
+    if (firstStartFretCol >= 0 && lastStartFretCol > firstStartFretCol) {
+        const minC = firstStartFretCol;
+        const maxC = lastStartFretCol;
         if (maxC - minC >= MIN_BARRE_SPAN) {
             let allFretted = true;
             for (let col = minC; col <= maxC; col++) {
@@ -456,6 +523,7 @@ function _chPlayerTarget() {
         : legacyControls;
     const layoutControls = document.getElementById('player-footer') || legacyControls;
     if (!player || !controls || !window.highway) return null;
+    _chMainHighwayCanvas = document.getElementById('highway');
     return { player, controls, layoutControls, highwayApi: window.highway };
 }
 
@@ -464,7 +532,11 @@ function _chIsSplitActive() {
     if (ss && typeof ss.isActive === 'function') {
         try { return !!ss.isActive(); } catch (_) { return false; }
     }
-    return !!document.getElementById('splitscreen-wrap');
+    const wrap = document.getElementById('splitscreen-wrap');
+    if (!wrap) return false;
+    const screen = typeof wrap.closest === 'function' ? wrap.closest('.screen') : null;
+    if (screen) return screen.classList.contains('active');
+    return wrap.offsetParent !== null;
 }
 
 function _chRememberHighway(canvas, highwayApi) {
@@ -475,6 +547,12 @@ function _chRememberHighway(canvas, highwayApi) {
     }
     _chHighwaysByCanvas.set(canvas, highwayApi);
     canvas.__chordsStripHighway = highwayApi;
+    if (!_chVisibilityByCanvas.has(canvas)
+        && typeof highwayApi.isVisible === 'function') {
+        try {
+            _chVisibilityByCanvas.set(canvas, highwayApi.isVisible() !== false);
+        } catch (_) { /* the visibility event will populate it later */ }
+    }
     _chScheduleSync();
 }
 
@@ -485,6 +563,7 @@ function _chForgetHighway(highwayApi) {
                 delete canvas.__chordsStripHighway;
             }
             _chHighwaysByCanvas.delete(canvas);
+            _chVisibilityByCanvas.delete(canvas);
         }
     }
     _chScheduleSync();
@@ -503,88 +582,143 @@ function _chHandleCanvasReplaced(event) {
         delete oldCanvas.__chordsStripHighway;
     }
     _chHighwaysByCanvas.delete(oldCanvas);
+    if (_chMainHighwayCanvas === oldCanvas) _chMainHighwayCanvas = newCanvas;
+    if (_chVisibilityByCanvas.has(oldCanvas)) {
+        _chVisibilityByCanvas.set(newCanvas, _chVisibilityByCanvas.get(oldCanvas));
+        _chVisibilityByCanvas.delete(oldCanvas);
+    }
     _chRememberHighway(newCanvas, highwayApi);
 }
 
+function _chHighwayIsVisible(canvas) {
+    return !canvas || _chVisibilityByCanvas.get(canvas) !== false;
+}
+
+function _chSetSurfaceHidden(surface, hidden) {
+    if (!surface) return;
+    for (const element of [
+        surface.canvas,
+        surface.dismissBtn,
+        surface.summaryBtn,
+    ]) {
+        if (element) element.hidden = !!hidden;
+    }
+    if (hidden && surface.summaryPanel) {
+        surface.summaryPanel.hidden = true;
+        surface.summaryPanel.style.display = 'none';
+    } else if (surface.summaryPanel) {
+        surface.summaryPanel.hidden = false;
+    }
+}
+
+function _chApplyHighwayVisibility(canvas, visible) {
+    if (canvas === _chMainHighwayCanvas) {
+        _chSetSurfaceHidden({
+            canvas: _chCanvas,
+            dismissBtn: _chDismissBtn,
+            summaryBtn: _chSummaryBtn,
+            summaryPanel: _chSummaryPanel,
+        }, !visible);
+    }
+    for (const inst of _chSplitInstances.values()) {
+        if (inst.highwayCanvas === canvas) {
+            _chSetSurfaceHidden(inst, !visible);
+        }
+    }
+}
+
+function _chHandleHighwayVisibility(event) {
+    const detail = event && event.detail;
+    const canvas = detail && detail.canvas;
+    if (!canvas) return;
+    const visible = detail.visible !== false;
+    _chVisibilityByCanvas.set(canvas, visible);
+    _chApplyHighwayVisibility(canvas, visible);
+    if (visible) {
+        _chResizeAll();
+        _chEnsureAnimationLoop();
+    } else if (!_chHasDrawableSurface() && _chAnimationId != null) {
+        cancelAnimationFrame(_chAnimationId);
+        _chAnimationId = null;
+    }
+    _chContributeDiagnostics();
+}
+
 function _chWrapHighwayApi(highwayApi) {
-    if (!highwayApi || highwayApi.__chordsStripWrapToken === _chApiWrapToken) return highwayApi;
+    if (!highwayApi) return highwayApi;
+    const hooks = highwayApi.__chordsStripHooks
+        || (highwayApi.__chordsStripHooks = {});
+    if (hooks.installed) return highwayApi;
 
-    if (!highwayApi.__chordsStripOriginalInit && typeof highwayApi.init === 'function') {
-        highwayApi.__chordsStripOriginalInit = highwayApi.init;
-    }
-    if (!highwayApi.__chordsStripOriginalStop && typeof highwayApi.stop === 'function') {
-        highwayApi.__chordsStripOriginalStop = highwayApi.stop;
-    }
-    if (!highwayApi.__chordsStripOriginalResize && typeof highwayApi.resize === 'function') {
-        highwayApi.__chordsStripOriginalResize = highwayApi.resize;
-    }
-
-    const origInit = highwayApi.__chordsStripOriginalInit;
-    if (origInit) {
-        highwayApi.init = function(canvas, ...rest) {
+    hooks.installed = true;
+    if (typeof highwayApi.init === 'function') {
+        hooks.originalInit = highwayApi.init;
+        hooks.initWrapper = function(canvas, ...rest) {
             // Register before init: WebGL visualizations can replace the canvas
             // during init(), and the canvas-replaced event needs this mapping.
-            _chRememberHighway(canvas, this);
-            const result = origInit.call(this, canvas, ...rest);
-            if (canvas && canvas.isConnected) {
-                _chRememberHighway(canvas, this);
-            } else {
-                _chScheduleSync();
+            const beforeImpl = _chState.impl;
+            if (beforeImpl && typeof beforeImpl.rememberHighway === 'function') {
+                beforeImpl.rememberHighway(canvas, this);
+            }
+            const result = hooks.originalInit.call(this, canvas, ...rest);
+            const afterImpl = _chState.impl;
+            if (afterImpl) {
+                if (canvas && canvas.isConnected
+                    && typeof afterImpl.rememberHighway === 'function') {
+                    afterImpl.rememberHighway(canvas, this);
+                } else if (typeof afterImpl.scheduleSync === 'function') {
+                    afterImpl.scheduleSync();
+                }
             }
             return result;
         };
+        highwayApi.init = hooks.initWrapper;
     }
 
-    const origStop = highwayApi.__chordsStripOriginalStop;
-    if (origStop) {
-        highwayApi.stop = function(...args) {
-            _chForgetHighway(this);
-            return origStop.apply(this, args);
+    if (typeof highwayApi.stop === 'function') {
+        hooks.originalStop = highwayApi.stop;
+        hooks.stopWrapper = function(...args) {
+            const impl = _chState.impl;
+            if (impl && typeof impl.forgetHighway === 'function') {
+                impl.forgetHighway(this);
+            }
+            return hooks.originalStop.apply(this, args);
         };
+        highwayApi.stop = hooks.stopWrapper;
     }
 
-    const origResize = highwayApi.__chordsStripOriginalResize;
-    if (origResize) {
-        highwayApi.resize = function(...args) {
-            const result = origResize.apply(this, args);
-            if (!_chReserveResizeReentry) {
-                _chReserveResizeReentry = true;
-                try { _chResizeAll(); }
-                finally { _chReserveResizeReentry = false; }
+    if (typeof highwayApi.resize === 'function') {
+        hooks.originalResize = highwayApi.resize;
+        hooks.resizeWrapper = function(...args) {
+            const result = hooks.originalResize.apply(this, args);
+            const impl = _chState.impl;
+            if (impl && typeof impl.resizeAll === 'function') {
+                impl.resizeAll();
             }
             return result;
         };
+        highwayApi.resize = hooks.resizeWrapper;
     }
 
-    highwayApi.__chordsStripWrapToken = _chApiWrapToken;
     return highwayApi;
 }
 
-function _chUnwrapHighwayApi(highwayApi) {
-    if (!highwayApi || highwayApi.__chordsStripWrapToken !== _chApiWrapToken) return;
-    if (highwayApi.__chordsStripOriginalInit) {
-        highwayApi.init = highwayApi.__chordsStripOriginalInit;
-    }
-    if (highwayApi.__chordsStripOriginalStop) {
-        highwayApi.stop = highwayApi.__chordsStripOriginalStop;
-    }
-    if (highwayApi.__chordsStripOriginalResize) {
-        highwayApi.resize = highwayApi.__chordsStripOriginalResize;
-    }
-    delete highwayApi.__chordsStripWrapToken;
-}
-
 function _chInstallCreateHighwayHook() {
-    if (typeof window.createHighway === 'function'
-        && window.createHighway !== _chState.createHighwayWrapper) {
+    const hooks = _chState.hooks || (_chState.hooks = {});
+    if (!hooks.createHighwayInstalled && typeof window.createHighway === 'function') {
         const original = window.createHighway;
         const wrapper = function(...args) {
-            return _chWrapHighwayApi(original.apply(this, args));
+            const highwayApi = original.apply(this, args);
+            const impl = _chState.impl;
+            return impl && typeof impl.wrapHighwayApi === 'function'
+                ? impl.wrapHighwayApi(highwayApi)
+                : highwayApi;
         };
         wrapper.__chordsStripOriginal = original;
         window.createHighway = wrapper;
-        _chState.createHighwayOriginal = original;
-        _chState.createHighwayWrapper = wrapper;
+        hooks.createHighwayOriginal = original;
+        hooks.createHighwayWrapper = wrapper;
+        hooks.createHighwayInstalled = true;
     }
 
     _chWrapHighwayApi(window.highway);
@@ -641,15 +775,15 @@ function _chElementVisible(el) {
 }
 
 function _chCollectChordSummary(highwayApi) {
-    const chords = typeof highwayApi?.getChords === 'function'
-        ? highwayApi.getChords()
-        : (typeof highwayApi?.getFilteredChords === 'function' ? highwayApi.getFilteredChords() : []);
+    const chords = typeof highwayApi?.getFilteredChords === 'function'
+        ? highwayApi.getFilteredChords()
+        : (typeof highwayApi?.getChords === 'function' ? highwayApi.getChords() : []);
     const chordTemplates = typeof highwayApi?.getChordTemplates === 'function'
         ? highwayApi.getChordTemplates() : [];
 
     if (!Array.isArray(chords) || !chords.length || !chordTemplates) return [];
 
-    const fallbackStrings = Math.max(4, resolveStringCount(highwayApi));
+    const fallbackStrings = Math.max(1, resolveStringCount(highwayApi));
     const counts = new Map();
     for (const chord of chords) {
         if (!chord) continue;
@@ -666,7 +800,7 @@ function _chCollectChordSummary(highwayApi) {
                 count: 0,
                 frets,
                 fingers,
-                stringCount: Math.max(4, frets.length || fallbackStrings),
+                stringCount: fallbackStrings || Math.max(1, frets.length),
             });
         }
         counts.get(key).count += 1;
@@ -676,7 +810,7 @@ function _chCollectChordSummary(highwayApi) {
         .sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name));
 }
 
-function _chRenderSummaryDiagram(canvas, item, inverted) {
+function _chRenderSummaryDiagram(canvas, item, mirrored) {
     if (!canvas || !item) return;
     const cssW = 118;
     // Keep the same card proportion used by the live strip cards:
@@ -708,8 +842,8 @@ function _chRenderSummaryDiagram(canvas, item, inverted) {
         item.name,
         frets,
         item.fingers || [],
-        Math.max(4, item.stringCount || frets.length || 6),
-        !!inverted,
+        Math.max(1, item.stringCount || frets.length || 6),
+        !!mirrored,
         1,
     );
 }
@@ -797,7 +931,7 @@ async function _chResolveSummaryMeta(highwayApi) {
     }
 }
 
-function _chSummaryDiagramDataUrl(item, inverted) {
+function _chSummaryDiagramDataUrl(item, mirrored) {
     const cssW = 118;
     const cssH = Math.max(84, Math.round((cssW - CHORD_CARD_HORIZONTAL_FRAME) / CHORD_CARD_BASE_TO_HEIGHT));
     const canvas = document.createElement('canvas');
@@ -814,10 +948,10 @@ function _chSummaryDiagramDataUrl(item, inverted) {
     const frets = item && item.frets && item.frets.length
         ? item.frets
         : Array.from({ length: (item && item.stringCount) || 6 }, () => -1);
-    const stringCount = Math.max(4, (item && item.stringCount) || frets.length || 6);
+    const stringCount = Math.max(1, (item && item.stringCount) || frets.length || 6);
     const COLS = Math.max(1, Math.min(stringCount, 12));
     const ROWS = 4;
-    const getStrIdx = (col) => (inverted ? COLS - 1 - col : col);
+    const getStrIdx = (col) => (mirrored ? COLS - 1 - col : col);
 
     const playedFrets = frets.filter((f) => typeof f === 'number' && f > 0);
     const minFret = playedFrets.length ? Math.min(...playedFrets) : 1;
@@ -959,12 +1093,12 @@ async function _chPrintSummary(highwayApi, rows) {
     const year = meta.year ? String(meta.year).trim() : '';
     const albumYear = [album, year].filter(Boolean).join(' · ');
     const safeAlbumYear = _chEscapeHtml(albumYear || '-');
-    const inverted = typeof highwayApi?.getInverted === 'function' ? highwayApi.getInverted() : false;
+    const mirrored = resolveStringMirror(highwayApi);
 
     const cardsHtml = rows.map((item) => {
         const name = String(item.name || '').trim();
         const safeName = _chEscapeHtml(name);
-        const imgUrl = _chSummaryDiagramDataUrl({ ...item, name }, inverted);
+        const imgUrl = _chSummaryDiagramDataUrl({ ...item, name }, mirrored);
         return (
             '<div class="ch-card">' +
                 '<div class="name">' + safeName + '</div>' +
@@ -1046,9 +1180,7 @@ function _chRenderSummaryPanel(panel, highwayApi) {
         empty.style.cssText = 'font-size:12px;color:#9ca3af;';
         listWrap.appendChild(empty);
     } else {
-        const inverted = typeof highwayApi?.getInverted === 'function'
-            ? highwayApi.getInverted()
-            : false;
+        const mirrored = resolveStringMirror(highwayApi);
 
         for (const item of rows) {
             const row = document.createElement('div');
@@ -1060,7 +1192,7 @@ function _chRenderSummaryPanel(panel, highwayApi) {
             const displayName = String(item.name || '').trim();
 
             const diagram = document.createElement('canvas');
-            _chRenderSummaryDiagram(diagram, { ...item, name: displayName }, inverted);
+            _chRenderSummaryDiagram(diagram, { ...item, name: displayName }, mirrored);
 
             const info = document.createElement('div');
             info.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;flex:1 1 auto;';
@@ -1294,7 +1426,7 @@ function _chResizeSurface({
     heightFactor,
     dismissOffset,
 }) {
-    if (!host || !host.isConnected || !canvas) return;
+    if (!host || !host.isConnected || !canvas) return null;
 
     const controlsH = _chElementVisible(controls) ? controls.offsetHeight : 0;
     const cssWidth = host.clientWidth || 0;
@@ -1333,22 +1465,17 @@ function _chResizeSurface({
         const maxPanelH = Math.max(120, Math.floor((host.clientHeight || 0) - controlsH - cssHeight - 16));
         summaryPanel.style.maxHeight = maxPanelH + 'px';
     }
+    return { width: cssWidth, height: cssHeight };
 }
 
-function _chShouldUseDrawHook(_highwayApi) {
-    // Keep Chords Strip renderer-agnostic: a DOM overlay works with 2D,
-    // 3D, and visualization plugins that do not forward highway draw hooks.
-    return false;
-}
-
-function _chDrawArea(ctx, width, height, highwayApi, errorState, onError, options = {}) {
+function _chDrawArea(ctx, width, height, highwayApi, errorState, onError, options = null) {
     const W = Math.max(0, width || 0);
     const H = Math.max(0, height || 0);
     if (!ctx || !highwayApi || W <= 0 || H <= 0) return false;
 
     let surfaceSaved = false;
     try {
-        if (options.clear !== false) {
+        if (!options || options.clear !== false) {
             ctx.clearRect(0, 0, W, H);
         }
 
@@ -1396,11 +1523,13 @@ function _chDrawArea(ctx, width, height, highwayApi, errorState, onError, option
 
         drawChordBoxes(
             ctx,
-            { clientWidth: W, clientHeight: chordAreaHeight },
+            W,
+            chordAreaHeight,
             chords,
             chordTemplates,
             now,
             highwayApi,
+            options && options.scratch ? options.scratch : options,
         );
         drawChordTimeline(ctx, W, H, timelineHeight, beats, chords, now);
 
@@ -1428,115 +1557,6 @@ function _chDrawArea(ctx, width, height, highwayApi, errorState, onError, option
     }
 
     return true;
-}
-
-function _chDrawHook(ctx, width, height) {
-    if (!_chEnabled || !ctx) return;
-    const highwayApi = _chDrawHookHighway || window.highway;
-    if (!_chShouldUseDrawHook(highwayApi)) return;
-
-    const W = Math.max(0, width || 0);
-    const H = Math.max(0, height || 0);
-    if (W <= 0 || H <= 0) return;
-
-    const stripH = Math.max(1, Math.min(H, Math.max(120, H * 0.15)));
-    ctx.save();
-    ctx.translate(0, H - stripH);
-    _chDrawArea(
-        ctx,
-        W,
-        stripH,
-        highwayApi,
-        {
-            get logged() { return _chDrawErrorLogged; },
-            set logged(v) { _chDrawErrorLogged = v; },
-        },
-        () => _chSetEnabled(false),
-        { clear: false },
-    );
-    ctx.restore();
-}
-
-function _chCreatePanelDrawHook(inst) {
-    return function(ctx, width, height) {
-        if (!inst || !inst.enabled || !ctx) return;
-        const highwayApi = inst.highwayApi;
-        if (!_chShouldUseDrawHook(highwayApi)) return;
-
-        const W = Math.max(0, width || 0);
-        const H = Math.max(0, height || 0);
-        if (W <= 0 || H <= 0) return;
-
-        const stripH = Math.max(1, Math.min(H, Math.max(70, H * 0.18)));
-        ctx.save();
-        ctx.translate(0, H - stripH);
-        _chDrawArea(
-            ctx,
-            W,
-            stripH,
-            highwayApi,
-            {
-                get logged() { return inst.drawErrorLogged; },
-                set logged(v) { inst.drawErrorLogged = v; },
-            },
-            () => _chSetPanelEnabled(inst, false),
-            { clear: false },
-        );
-        ctx.restore();
-    };
-}
-
-function _chEnsureDrawHook(highwayApi) {
-    if (!_chShouldUseDrawHook(highwayApi)) return false;
-    if (_chDrawHookHighway === highwayApi) return true;
-
-    _chRemoveDrawHook();
-    try {
-        highwayApi.addDrawHook(_chDrawHook);
-        _chDrawHookHighway = highwayApi;
-        return true;
-    } catch (err) {
-        console.warn('[chordsstrip] failed to install highway draw hook:', err);
-        _chDrawHookHighway = null;
-        return false;
-    }
-}
-
-function _chRemoveDrawHook() {
-    if (!_chDrawHookHighway) return;
-    if (typeof _chDrawHookHighway.removeDrawHook === 'function') {
-        try { _chDrawHookHighway.removeDrawHook(_chDrawHook); }
-        catch (_) { /* best-effort cleanup */ }
-    }
-    _chDrawHookHighway = null;
-}
-
-function _chEnsurePanelDrawHook(inst) {
-    if (!inst || !_chShouldUseDrawHook(inst.highwayApi)) return false;
-    if (inst.drawHook && inst.drawHookHighway === inst.highwayApi) return true;
-
-    _chRemovePanelDrawHook(inst);
-    inst.drawHook = _chCreatePanelDrawHook(inst);
-    inst.drawHookHighway = inst.highwayApi;
-    try {
-        inst.highwayApi.addDrawHook(inst.drawHook);
-        return true;
-    } catch (err) {
-        console.warn('[chordsstrip] failed to install panel draw hook:', err);
-        inst.drawHook = null;
-        inst.drawHookHighway = null;
-        return false;
-    }
-}
-
-function _chRemovePanelDrawHook(inst) {
-    if (!inst || !inst.drawHookHighway || !inst.drawHook) return;
-    if (typeof inst.drawHookHighway.removeDrawHook === 'function') {
-        try { inst.drawHookHighway.removeDrawHook(inst.drawHook); }
-        catch (_) { /* best-effort cleanup */ }
-    }
-    inst.drawHook = null;
-    inst.drawHookHighway = null;
 }
 
 /**
@@ -1609,7 +1629,24 @@ function _chUpdateButton() {
 }
 
 function _chAnyEnabled() {
-    return _chEnabled || Array.from(_chSplitInstances.values()).some((inst) => inst.enabled);
+    if (_chEnabled) return true;
+    for (const inst of _chSplitInstances.values()) {
+        if (inst.enabled) return true;
+    }
+    return false;
+}
+
+function _chHasDrawableSurface() {
+    if (_chEnabled && _chCanvas && _chCtx && _chHighwayIsVisible(_chMainHighwayCanvas)) {
+        return true;
+    }
+    for (const inst of _chSplitInstances.values()) {
+        if (inst.enabled && inst.canvas && inst.ctx
+            && _chHighwayIsVisible(inst.highwayCanvas)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -1631,18 +1668,14 @@ function _chSetPanelEnabled(inst, enabled) {
     if (inst.enabled) {
         inst.drawErrorLogged = false;
         if (!inst.highwayApi) {
-            _chRemovePanelDrawHook(inst);
-            _chRemovePanelCanvas(inst);
-        } else if (_chEnsurePanelDrawHook(inst)) {
             _chRemovePanelCanvas(inst);
         } else {
-            _chRemovePanelDrawHook(inst);
             _chCreatePanelCanvas(inst);
         }
     } else {
-        _chRemovePanelDrawHook(inst);
         _chRemovePanelCanvas(inst);
     }
+    _chContributeDiagnostics();
 }
 
 /**
@@ -1663,13 +1696,12 @@ function _chSetEnabled(enabled) {
         }
         _chSyncTargets();
     } else {
-        _chRemoveDrawHook();
         _chRemoveCanvas();
         for (const inst of _chSplitInstances.values()) {
-            _chRemovePanelDrawHook(inst);
             _chRemovePanelCanvas(inst);
         }
     }
+    _chContributeDiagnostics();
 }
 
 /**
@@ -1677,7 +1709,6 @@ function _chSetEnabled(enabled) {
  */
 function _chCreateCanvas() {
     if (_chCanvas) return;
-    _chRemoveDrawHook();
     if (_chIsSplitActive()) {
         _chSyncPanelTargets();
         return;
@@ -1688,6 +1719,10 @@ function _chCreateCanvas() {
 
     const hostStyle = window.getComputedStyle(player);
     if (hostStyle.position === 'static') {
+        _chPlayerPositionRestore = {
+            player,
+            position: player.style.position,
+        };
         player.style.position = 'relative';
     }
 
@@ -1696,18 +1731,18 @@ function _chCreateCanvas() {
         before: layoutControls,
         canvasId: 'chords-canvas',
         canvasClass: 'chords-canvas',
-        canvasZ: 20,
+        canvasZ: 10,
         dismissId: 'btn-chords-dismiss',
-        dismissZ: 21,
+        dismissZ: 18,
         dismissSize: 24,
         dismissFontSize: 12,
         onDismiss: () => _chSetEnabled(false),
         summaryId: 'btn-chords-summary',
-        summaryZ: 21,
+        summaryZ: 18,
         summaryHeight: 24,
         summaryFontSize: 11,
         summaryPanelId: 'chords-summary-panel',
-        summaryPanelZ: 22,
+        summaryPanelZ: 19,
         onSummaryToggle: (panel) => _chToggleSummaryPanel(panel, window.highway),
     });
 
@@ -1716,6 +1751,7 @@ function _chCreateCanvas() {
     _chSummaryBtn = surface.summaryBtn;
     _chSummaryPanel = surface.summaryPanel;
     _chCtx = surface.ctx;
+    _chSetSurfaceHidden(surface, !_chHighwayIsVisible(_chMainHighwayCanvas));
     _chResize();
     _chEnsureAnimationLoop();
 }
@@ -1810,7 +1846,6 @@ function _chRemovePanelCanvas(inst) {
 
 function _chRemovePanelInstance(inst) {
     if (!inst) return;
-    _chRemovePanelDrawHook(inst);
     _chRemovePanelCanvas(inst);
     if (inst.button) {
         inst.button.remove();
@@ -1826,7 +1861,7 @@ function _chRemoveAllPanelInstances() {
 }
 
 function _chEnsureAnimationLoop() {
-    if (_chAnimationId == null && _chAnyEnabled()) {
+    if (_chAnimationId == null && _chHasDrawableSurface()) {
         _chAnimationId = requestAnimationFrame(_chDraw);
     }
 }
@@ -1834,7 +1869,6 @@ function _chEnsureAnimationLoop() {
 function _chCreatePanelCanvas(inst) {
     if (!inst || inst.canvas) return;
     if (!inst.panelDiv || !inst.panelDiv.isConnected) return;
-    _chRemovePanelDrawHook(inst);
 
     const surface = _chCreateOverlaySurface({
         host: inst.panelDiv,
@@ -1857,13 +1891,14 @@ function _chCreatePanelCanvas(inst) {
     inst.summaryPanel = surface.summaryPanel;
     inst.ctx = surface.ctx;
     inst.drawErrorLogged = false;
+    _chSetSurfaceHidden(surface, !_chHighwayIsVisible(inst.highwayCanvas));
     _chResizePanel(inst);
     _chEnsureAnimationLoop();
 }
 
 function _chResizePanel(inst) {
     if (!inst || !inst.canvas) return;
-    _chResizeSurface({
+    const size = _chResizeSurface({
         host: inst.panelDiv,
         controls: inst.controls,
         highwayCanvas: inst.highwayCanvas,
@@ -1877,6 +1912,10 @@ function _chResizePanel(inst) {
         heightFactor: 0.18,
         dismissOffset: 28,
     });
+    if (size) {
+        inst.cssWidth = size.width;
+        inst.cssHeight = size.height;
+    }
 }
 
 function _chResizePanels() {
@@ -1913,16 +1952,27 @@ function _chSyncPanelTargets() {
                 dismissBtn: null,
                 summaryBtn: null,
                 summaryPanel: null,
-                drawHook: null,
-                drawHookHighway: null,
                 drawErrorLogged: false,
+                cssWidth: 0,
+                cssHeight: 0,
+                scratch: {
+                    clear: true,
+                    visible: [],
+                    unique: [],
+                    candidates: [],
+                    upcoming: [],
+                    itemPool: [],
+                },
+            };
+            inst.errorState = {
+                get logged() { return inst.drawErrorLogged; },
+                set logged(value) { inst.drawErrorLogged = value; },
             };
             _chSplitInstances.set(target.panelDiv, inst);
         } else {
             const highwayChanged = inst.highwayApi !== target.highwayApi;
             if (highwayChanged) {
                 _chReleaseReservedLayout(inst.highwayApi, inst.highwayCanvas);
-                _chRemovePanelDrawHook(inst);
                 inst.drawErrorLogged = false;
             }
             inst.key = target.key;
@@ -1937,16 +1987,11 @@ function _chSyncPanelTargets() {
         _chEnsurePanelButton(inst);
         if (inst.enabled) {
             if (!inst.highwayApi) {
-                _chRemovePanelDrawHook(inst);
-                _chRemovePanelCanvas(inst);
-            } else if (_chEnsurePanelDrawHook(inst)) {
                 _chRemovePanelCanvas(inst);
             } else {
-                _chRemovePanelDrawHook(inst);
                 _chCreatePanelCanvas(inst);
             }
         } else {
-            _chRemovePanelDrawHook(inst);
             _chRemovePanelCanvas(inst);
         }
     }
@@ -1965,7 +2010,7 @@ function _chResize() {
     if (!_chCanvas) return;
     const target = _chPlayerTarget();
     if (!target) return;
-    _chResizeSurface({
+    const size = _chResizeSurface({
         host: target.player,
         controls: target.layoutControls,
         highwayCanvas: document.getElementById('highway'),
@@ -1979,6 +2024,10 @@ function _chResize() {
         heightFactor: 0.15,
         dismissOffset: 30,
     });
+    if (size) {
+        _chMainCssWidth = size.width;
+        _chMainCssHeight = size.height;
+    }
 }
 
 /**
@@ -1992,47 +2041,55 @@ function _chResizeAll() {
 /**
  * Render one overlay frame and schedule the next one while enabled.
  */
-function _chDrawSurface(canvas, ctx, highwayApi, errorState, onError) {
+function _chDrawSurface(canvas, ctx, width, height, highwayApi, errorState, onError, scratch) {
     if (!canvas || !ctx || !highwayApi) return false;
-
-    return _chDrawArea(ctx, canvas.clientWidth, canvas.clientHeight, highwayApi, errorState, onError);
+    return _chDrawArea(
+        ctx,
+        width,
+        height,
+        highwayApi,
+        errorState,
+        onError,
+        scratch,
+    );
 }
 
 function _chDraw() {
     _chAnimationId = null;
-    if (!_chAnyEnabled()) return;
+    if (!_chHasDrawableSurface()) return;
 
     let hasSurface = false;
 
-    if (_chEnabled && _chCanvas && _chCtx) {
+    if (_chEnabled && _chCanvas && _chCtx && _chHighwayIsVisible(_chMainHighwayCanvas)) {
         hasSurface = _chDrawSurface(
             _chCanvas,
             _chCtx,
+            _chMainCssWidth,
+            _chMainCssHeight,
             window.highway,
-            {
-                get logged() { return _chDrawErrorLogged; },
-                set logged(v) { _chDrawErrorLogged = v; },
-            },
+            _chMainErrorState,
             () => _chSetEnabled(false),
+            _chMainScratch,
         ) || hasSurface;
     }
 
     for (const inst of _chSplitInstances.values()) {
         if (!inst.enabled) continue;
         if (!inst.canvas || !inst.ctx) continue;
+        if (!_chHighwayIsVisible(inst.highwayCanvas)) continue;
         hasSurface = _chDrawSurface(
             inst.canvas,
             inst.ctx,
+            inst.cssWidth,
+            inst.cssHeight,
             inst.highwayApi,
-            {
-                get logged() { return inst.drawErrorLogged; },
-                set logged(v) { inst.drawErrorLogged = v; },
-            },
+            inst.errorState,
             () => _chSetPanelEnabled(inst, false),
+            inst.scratch,
         ) || hasSurface;
     }
 
-    if (_chAnyEnabled() && hasSurface) {
+    if (_chHasDrawableSurface() && hasSurface) {
         _chAnimationId = requestAnimationFrame(_chDraw);
     }
 }
@@ -2042,26 +2099,34 @@ function _chDraw() {
  */
 function _chSyncTargets() {
     _chAttachCanvasReplacedListener();
+    _chAttachHighwayVisibilityListener();
     _chInstallCreateHighwayHook();
     for (const [canvas] of Array.from(_chHighwaysByCanvas.entries())) {
         if (!canvas.isConnected) _chHighwaysByCanvas.delete(canvas);
     }
 
-    if (_chIsSplitActive()) {
-        _chRemoveDrawHook();
+    const splitActive = _chIsSplitActive();
+    if (splitActive) {
         _chRemoveCanvas();
         _chRemoveButton();
         _chSyncPanelTargets();
+        _chContributeDiagnostics();
         return;
     }
 
     _chRemoveAllPanelInstances();
+    if (_chActiveScreenId && _chActiveScreenId !== 'player') {
+        _chRemoveCanvas();
+        _chRemoveButton();
+        _chContributeDiagnostics();
+        return;
+    }
 
     const target = _chPlayerTarget();
     if (!target) {
-        _chRemoveDrawHook();
         _chRemoveCanvas();
         _chRemoveButton();
+        _chContributeDiagnostics();
         return;
     }
 
@@ -2075,24 +2140,19 @@ function _chSyncTargets() {
     _chInjectButton();
     _chUpdateButton();
     if (_chEnabled) {
-        if (_chEnsureDrawHook(target.highwayApi)) {
-            _chRemoveCanvas();
+        if (!_chCanvas) {
+            _chCreateCanvas();
         } else {
-            _chRemoveDrawHook();
-            if (!_chCanvas) {
-                _chCreateCanvas();
-            } else {
-                _chResize();
-                // The canvas can survive a song/player transition after its
-                // requestAnimationFrame loop was cancelled. Reusing it must
-                // restart rendering just like creating or toggling it does.
-                _chEnsureAnimationLoop();
-            }
+            _chResize();
+            // The canvas can survive a song/player transition after its
+            // requestAnimationFrame loop was cancelled. Reusing it must
+            // restart rendering just like creating or toggling it does.
+            _chEnsureAnimationLoop();
         }
     } else {
-        _chRemoveDrawHook();
         _chRemoveCanvas();
     }
+    _chContributeDiagnostics();
 }
 
 /**
@@ -2115,6 +2175,17 @@ function _chAttachCanvasReplacedListener() {
     }
 }
 
+function _chAttachHighwayVisibilityListener() {
+    if (_chHighwayVisibilityHandler) return;
+    if (!window.feedBack || typeof window.feedBack.on !== 'function') return;
+    _chHighwayVisibilityHandler = _chHandleHighwayVisibility;
+    try {
+        window.feedBack.on('highway:visibility', _chHighwayVisibilityHandler);
+    } catch (_) {
+        _chHighwayVisibilityHandler = null;
+    }
+}
+
 /**
  * Coalesce mutation observer bursts into a single target sync.
  */
@@ -2129,7 +2200,11 @@ function _chScheduleSync() {
 function _chAttachScreenChangedListener() {
     if (_chScreenChangedHandler) return;
     if (!window.feedBack || typeof window.feedBack.on !== 'function') return;
-    _chScreenChangedHandler = _chScheduleSync;
+    _chScreenChangedHandler = (event) => {
+        const nextId = event && event.detail && event.detail.id;
+        if (typeof nextId === 'string') _chActiveScreenId = nextId;
+        _chScheduleSync();
+    };
     window.feedBack.on('screen:changed', _chScreenChangedHandler);
 }
 
@@ -2140,13 +2215,42 @@ function _chAttachSongReadyListener() {
     window.feedBack.on('song:ready', _chSongReadyHandler);
 }
 
+function _chContributeDiagnostics() {
+    const diagnostics = window.feedBack && window.feedBack.diagnostics;
+    if (!diagnostics || typeof diagnostics.contribute !== 'function') return;
+    let enabledPanels = 0;
+    let visiblePanels = 0;
+    for (const inst of _chSplitInstances.values()) {
+        if (inst.enabled) enabledPanels += 1;
+        if (inst.enabled && _chHighwayIsVisible(inst.highwayCanvas)) visiblePanels += 1;
+    }
+    try {
+        diagnostics.contribute('chordsstrip', {
+            schema: 'chordsstrip.client_diag.v1',
+            enabled: _chEnabled,
+            active_screen: _chActiveScreenId,
+            main_surface: !!_chCanvas,
+            main_highway_visible: _chHighwayIsVisible(_chMainHighwayCanvas),
+            split_instances: _chSplitInstances.size,
+            split_enabled: enabledPanels,
+            split_visible: visiblePanels,
+            animation_active: _chAnimationId != null,
+        });
+    } catch (_) { /* diagnostics must never affect the overlay */ }
+}
+
 /**
  * Start all DOM hooks needed by the chords overlay.
  */
 function _chBoot() {
+    if (typeof document.querySelector === 'function') {
+        const activeScreen = document.querySelector('.screen.active');
+        if (activeScreen && activeScreen.id) _chActiveScreenId = activeScreen.id;
+    }
     _chInstallCreateHighwayHook();
     _chAttachResizeListener();
     _chAttachCanvasReplacedListener();
+    _chAttachHighwayVisibilityListener();
     _chAttachScreenChangedListener();
     _chAttachSongReadyListener();
     _chSyncTargets();
@@ -2155,14 +2259,52 @@ function _chBoot() {
 /**
  * Select currently relevant chords and draw their diagram cards.
  */
-function drawChordBoxes(chordCtx, chordCanvas, chords, chordTemplates, now, highwayApi = window.highway) {
-    if (!chordCtx || !chordCanvas) return;
-    if (!Array.isArray(chords) || chords.length === 0) return;
-    if (!chordTemplates || !Object.keys(chordTemplates).length) return;
+function _chDrawChordCandidate(
+    chordCtx,
+    item,
+    width,
+    verticalMargin,
+    outerWidth,
+    boxHeight,
+    stringCount,
+    mirrored,
+) {
+    if (!item || item.boxLeft > width || item.boxLeft + outerWidth < 0) return;
+    drawChordDiagramStyle(
+        chordCtx,
+        item.boxLeft,
+        verticalMargin,
+        outerWidth,
+        boxHeight,
+        item.chordName,
+        item.frets,
+        item.fingers,
+        stringCount,
+        mirrored,
+        item.opacity,
+    );
+}
 
-    const W = chordCanvas.clientWidth;
-    const H = chordCanvas.clientHeight;
+function drawChordBoxes(
+    chordCtx,
+    width,
+    height,
+    chords,
+    chordTemplates,
+    now,
+    highwayApi = window.highway,
+    scratch = null,
+) {
+    if (!chordCtx) return;
+    if (!Array.isArray(chords) || chords.length === 0) return;
+    if (!chordTemplates) return;
+
+    const W = width;
+    const H = height;
     if (W === 0 || H === 0) return;
+    const work = scratch && Array.isArray(scratch.visible)
+        ? scratch
+        : { visible: [], unique: [], candidates: [], upcoming: [], itemPool: [] };
 
     const hitX = W * HIT_LINE_FRAC;
     const tMin = now - BEHIND;
@@ -2181,7 +2323,8 @@ function drawChordBoxes(chordCtx, chordCanvas, chords, chordTemplates, now, high
         ? Math.min(windowStartIndex, currentIndex)
         : windowStartIndex;
 
-    const visible = [];
+    const visible = work.visible;
+    visible.length = 0;
     for (let i = firstVisibleIndex; i < chords.length; i++) {
         const ch = chords[i];
         if (!ch || typeof ch.t !== 'number') continue;
@@ -2190,7 +2333,8 @@ function drawChordBoxes(chordCtx, chordCanvas, chords, chordTemplates, now, high
     }
     if (!visible.length) return;
 
-    const unique = [];
+    const unique = work.unique;
+    unique.length = 0;
     let lastChordName = null;
     for (const ch of visible) {
         const template = chordTemplates[ch.id] ?? chordTemplates[Number(ch.id)];
@@ -2211,44 +2355,51 @@ function drawChordBoxes(chordCtx, chordCanvas, chords, chordTemplates, now, high
         else break;
     }
     if (activeIndex < 0) activeIndex = 0;
-    const candidates = unique.map((ch, index) => {
+    const candidates = work.candidates;
+    candidates.length = 0;
+    for (let index = 0; index < unique.length; index++) {
+        const ch = unique[index];
         const isCurrent = index === activeIndex;
         const template = chordTemplates[ch.id] ?? chordTemplates[Number(ch.id)];
-        if (!template) return null;
+        if (!template) continue;
 
         const chordName = template.name || `Chord ${ch.id}`;
         const frets = Array.isArray(template.frets) ? template.frets : [];
         const fingers = Array.isArray(template.fingers) ? template.fingers : [];
 
         if (chordName.startsWith('Chord ') || frets.every(f => f === -1 || f === null || f === undefined)) {
-            return null;
+            continue;
         }
 
         const dt = now - ch.t;
         const fadeOutAfter = 0.22;
-        if (!isCurrent && dt >= fadeOutAfter) return null;
+        if (!isCurrent && dt >= fadeOutAfter) continue;
 
         const approach = dt < 0
             ? 1 - Math.min(-dt, AHEAD) / AHEAD
             : Math.max(0, 1 - Math.min(dt, BEHIND) / BEHIND);
 
-        return {
-            ch,
-            isCurrent,
-            template,
-            chordName,
-            frets,
-            fingers,
-            trueX: isCurrent ? hitX : timeX(ch.t, now, W),
-            opacity: isCurrent ? 1 : Math.max(0.4, 0.4 + 0.6 * approach),
-        };
-    }).filter(Boolean);
+        const itemIndex = candidates.length;
+        const item = work.itemPool[itemIndex] || (work.itemPool[itemIndex] = {});
+        item.ch = ch;
+        item.isCurrent = isCurrent;
+        item.template = template;
+        item.chordName = chordName;
+        item.frets = frets;
+        item.fingers = fingers;
+        item.trueX = isCurrent ? hitX : timeX(ch.t, now, W);
+        item.opacity = isCurrent ? 1 : Math.max(0.4, 0.4 + 0.6 * approach);
+        candidates.push(item);
+    }
     if (!candidates.length) return;
 
-    const active = candidates.find(item => item.isCurrent) || candidates[0];
-    const upcoming = candidates
-        .filter(item => item !== active && item.ch.t > now)
-        .sort((a, b) => a.ch.t - b.ch.t);
+    let active = candidates[0];
+    const upcoming = work.upcoming;
+    upcoming.length = 0;
+    for (const item of candidates) {
+        if (item.isCurrent) active = item;
+        else if (item.ch.t > now) upcoming.push(item);
+    }
 
     // Keep card geometry stable while new chords enter the look-ahead window.
     // Deriving the width/spacing from `upcoming.length` made the whole tail
@@ -2283,37 +2434,45 @@ function drawChordBoxes(chordCtx, chordCanvas, chords, chordTemplates, now, high
     }
     chordCtx.restore();
 
-    const inverted = typeof highwayApi?.getInverted === 'function'
-        ? highwayApi.getInverted() : false;
-    const renderItem = (item) => {
-        if (!item || item.boxLeft > W || item.boxLeft + outerWidth < 0) return;
-        const stringCount = Math.max(4, item.frets.length || resolveStringCount(highwayApi));
-        drawChordDiagramStyle(
-            chordCtx,
-            item.boxLeft,
-            verticalMargin,
-            outerWidth,
-            boxHeight,
-            item.chordName,
-            item.frets,
-            item.fingers,
-            stringCount,
-            inverted,
-            item.opacity,
-        );
-    };
+    const mirrored = resolveStringMirror(highwayApi);
+    const stringCount = Math.max(1, resolveStringCount(highwayApi));
 
     // Farther cards first; the current chord is always the top-most card.
     for (let i = upcoming.length - 1; i >= 0; i--) {
-        renderItem(upcoming[i]);
+        _chDrawChordCandidate(
+            chordCtx,
+            upcoming[i],
+            W,
+            verticalMargin,
+            outerWidth,
+            boxHeight,
+            stringCount,
+            mirrored,
+        );
     }
-    renderItem(active);
+    _chDrawChordCandidate(
+        chordCtx,
+        active,
+        W,
+        verticalMargin,
+        outerWidth,
+        boxHeight,
+        stringCount,
+        mirrored,
+    );
 }
 
 /**
  * Tear down all DOM hooks and UI created by this plugin evaluation.
  */
 function _chCleanup() {
+    if (_chBootListener) {
+        document.removeEventListener('DOMContentLoaded', _chBootListener);
+        if (_chState.bootListener === _chBootListener) {
+            delete _chState.bootListener;
+        }
+        _chBootListener = null;
+    }
     if (_chSyncQueueTimer != null) {
         window.clearTimeout(_chSyncQueueTimer);
         _chSyncQueueTimer = null;
@@ -2329,6 +2488,13 @@ function _chCleanup() {
         catch (_) { /* best-effort cleanup */ }
     }
     _chCanvasReplacedHandler = null;
+    if (_chHighwayVisibilityHandler
+        && window.feedBack
+        && typeof window.feedBack.off === 'function') {
+        try { window.feedBack.off('highway:visibility', _chHighwayVisibilityHandler); }
+        catch (_) { /* best-effort cleanup */ }
+    }
+    _chHighwayVisibilityHandler = null;
     if (_chScreenChangedHandler
         && window.feedBack
         && typeof window.feedBack.off === 'function') {
@@ -2343,64 +2509,56 @@ function _chCleanup() {
         catch (_) { /* best-effort cleanup */ }
     }
     _chSongReadyHandler = null;
-    _chRemoveDrawHook();
     _chRemoveCanvas();
     _chRemoveButton();
     _chRemoveAllPanelInstances();
-    const seenHighways = new Set(_chHighwaysByCanvas.values());
-    if (window.highway) seenHighways.add(window.highway);
-    for (const highwayApi of seenHighways) {
-        _chUnwrapHighwayApi(highwayApi);
+    if (_chPlayerPositionRestore) {
+        const { player, position } = _chPlayerPositionRestore;
+        if (player && player.style.position === 'relative') {
+            player.style.position = position || '';
+        }
+        _chPlayerPositionRestore = null;
     }
-    if (_chState.createHighwayWrapper
-        && window.createHighway === _chState.createHighwayWrapper) {
-        window.createHighway = _chState.createHighwayOriginal;
-    }
-    if (_chState.playSongWrapper
-        && window.playSong === _chState.playSongWrapper) {
-        window.playSong = _chState.playSongOriginal;
+    _chVisibilityByCanvas.clear();
+    _chContributeDiagnostics();
+    if (_chState.impl && _chState.impl.token === _chImplToken) {
+        _chState.impl = null;
     }
     if (_chState.cleanup === _chCleanup) {
         delete _chState.cleanup;
         delete _chState.syncTargets;
-        delete _chState.createHighwayOriginal;
-        delete _chState.createHighwayWrapper;
-        delete _chState.playSongOriginal;
-        delete _chState.playSongWrapper;
     }
 }
 
-// Hooks
-
-/**
- * Wrap playSong once so a newly loaded song refreshes the overlay target.
- */
-function _chInstallPlaySongHook() {
-    // Idempotency: if screen.js is re-evaluated, don't re-wrap playSong.
-    if (_chState.playSongWrapper && window.playSong === _chState.playSongWrapper) return;
-
-    const origPlaySong = typeof window.playSong === 'function'
-        ? window.playSong
-        : async function() {};
-    const wrapper = async function(filename, arrangement) {
-        await origPlaySong(filename, arrangement);
-        const chords = window.__feedbackChordsStrip;
-        if (chords && typeof chords.syncTargets === 'function') {
-            chords.syncTargets();
-        }
-    };
-    _chState.playSongOriginal = origPlaySong;
-    _chState.playSongWrapper = wrapper;
-    window.playSong = wrapper;
-}
-
+_chState.impl = {
+    token: _chImplToken,
+    rememberHighway: _chRememberHighway,
+    forgetHighway: _chForgetHighway,
+    wrapHighwayApi: _chWrapHighwayApi,
+    scheduleSync: _chScheduleSync,
+    resizeAll() {
+        if (!_chReserveResizeReentry) _chResizeAll();
+    },
+};
 _chState.cleanup = _chCleanup;
 _chState.syncTargets = _chSyncTargets;
-_chInstallPlaySongHook();
 
 console.log('[chordsstrip] loaded');
 if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', _chBoot, { once: true });
+    _chBootListener = () => {
+        if (_chState.bootListener === _chBootListener) {
+            delete _chState.bootListener;
+        }
+        _chBootListener = null;
+        if (_chState.impl && _chState.impl.token === _chImplToken) {
+            _chBoot();
+        }
+    };
+    if (_chState.bootListener) {
+        document.removeEventListener('DOMContentLoaded', _chState.bootListener);
+    }
+    _chState.bootListener = _chBootListener;
+    document.addEventListener('DOMContentLoaded', _chBootListener, { once: true });
 } else {
     _chBoot();
 }

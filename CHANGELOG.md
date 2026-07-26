@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to Chords Strip are documented in this file.
+
+## [1.3.0] - 2026-07-26
+
+### Added
+
+- FeedBack 0.3.0-alpha.1 minimum-host declaration.
+- Left-handed chord-diagram rendering.
+- Highway visibility handling and privacy-safe client diagnostics.
+
+### Changed
+
+- Use the Host's authoritative string count and difficulty-filtered chords.
+- Stop rendering when the player or highway is hidden.
+- Cache layout dimensions and reduce per-frame scans and allocations.
+- Keep player overlay controls below the v3 chrome layers.
+
+### Fixed
+
+- Make repeated script hydration idempotent, including before `DOMContentLoaded`.
+- Preserve wrapper chains installed by other plugins.
+- Restore temporary player layout changes during cleanup.
+
+## [1.2.0] - 2026-07-14
+
+### Added
+
+- Chord summary and print-friendly chord sheet.
