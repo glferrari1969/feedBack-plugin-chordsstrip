@@ -1,7 +1,3 @@
-# Curated plugin candidacy: Chords Strip
-
-Use this text as the body of the initial FeedBack Discussion or issue.
-
 ## Summary
 
 I would like to propose **Chords Strip** for inclusion in FeedBack's curated
