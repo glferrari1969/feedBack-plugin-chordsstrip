@@ -1,5 +1,9 @@
 # FeedBack Plugin: Chords Strip
 
+[![Validate](https://github.com/glferrari1969/feedBack-plugin-chordsstrip/actions/workflows/validate.yml/badge.svg)](https://github.com/glferrari1969/feedBack-plugin-chordsstrip/actions/workflows/validate.yml)
+[![Release](https://img.shields.io/github/v/release/glferrari1969/feedBack-plugin-chordsstrip)](https://github.com/glferrari1969/feedBack-plugin-chordsstrip/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Chords Strip is a plugin for [FeedBack](https://github.com/got-feedback/feedBack) that displays upcoming chord diagrams in a compact overlay while a song is playing.
 
 ## Compatibility
@@ -31,11 +35,32 @@ docker compose restart
 
 A "Chords" button appears in the player plugin controls when a song is available.
 
+The control is labelled `Chords: off` while disabled and `Chords: on` while
+enabled.
+
 ## How It Works
 
 The plugin reads filtered chord events and chord templates through FeedBack's public highway API. The Summary panel reads chords from the active highway instance, so it always reflects the current arrangement without a separate arrangement selector. It uses its own canvas and animation loop, so it remains independent of the selected highway renderer. The overlay is removed and its animation is stopped when disabled.
 
 The animation also stops when the player or highway is hidden. Chord diagrams and summaries follow the active difficulty, string count, inversion, and left-handed setting.
+
+## Privacy and Permissions
+
+Chords Strip is a client-side plugin. It:
+
+- does not install Python packages or add server routes;
+- does not contact external services;
+- reads chart data through FeedBack's public highway APIs;
+- uses FeedBack's local song-information endpoint for printable metadata; and
+- stores only the on/off preference in browser `localStorage`.
+
+## Known Limitation
+
+The strip currently displays events exposed through FeedBack's public chord
+APIs. Arpeggios authored exclusively as `handShapes`, without corresponding
+chord events, are not displayed because FeedBack does not currently expose a
+public handshape getter for renderer-independent overlay plugins. Templates
+that provide `displayName` are supported.
 
 ## Printing From Summary
 
@@ -50,8 +75,26 @@ From the Summary panel, click **Print** to generate a print layout that includes
 Run the lifecycle regression tests with:
 
 ```bash
+node --check screen.js
 node --test tests/runtime.test.js
 ```
+
+Validate the manifest with the reference validator from
+[feedBack-plugin-spec](https://github.com/got-feedback/feedBack-plugin-spec):
+
+```bash
+python path/to/feedBack-plugin-spec/tools/validate.py path/to/chordsstrip
+```
+
+The GitHub Actions workflow runs all three checks on every push and pull
+request.
+
+## Support
+
+Report bugs and compatibility problems through the repository's
+[issue tracker](https://github.com/glferrari1969/feedBack-plugin-chordsstrip/issues).
+Please include the FeedBack version, plugin version, arrangement name, and
+browser console errors when applicable.
 
 ## License
 

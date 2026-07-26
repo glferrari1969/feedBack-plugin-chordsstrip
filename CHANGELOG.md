@@ -4,10 +4,18 @@ All notable changes to Chords Strip are documented in this file.
 
 ## [1.3.1] - 2026-07-26
 
+### Added
+
+- A dedicated plugin thumbnail for FeedBack's plugin gallery.
+- GitHub Actions checks for the official manifest validator, JavaScript syntax,
+  and runtime regression tests.
+
 ### Changed
 
 - Label the player and split-screen toggles explicitly as `Chords: on` or
   `Chords: off`, including matching accessibility state and action text.
+- Document privacy behavior, support information, and the current
+  handshape-only arpeggio limitation.
 
 ### Fixed
 

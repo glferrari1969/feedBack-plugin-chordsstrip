@@ -6,6 +6,7 @@
   "private": false,
   "description": "Displays synchronized chord diagrams above the note highway during playback.",
   "category": "practice",
+  "icon": "assets/thumb.svg",
   "script": "screen.js",
   "standards": [
     "plugin-runtime-idempotent.v1"

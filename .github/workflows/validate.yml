@@ -1,0 +1,46 @@
+name: Validate
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out Chords Strip
+        uses: actions/checkout@v4
+        with:
+          path: chordsstrip
+
+      - name: Check out FeedBack plugin specification
+        uses: actions/checkout@v4
+        with:
+          repository: got-feedBack/feedBack-plugin-spec
+          ref: v1.0.0
+          path: feedBack-plugin-spec
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install validator dependency
+        run: python -m pip install --disable-pip-version-check jsonschema
+
+      - name: Validate plugin manifest
+        run: python feedBack-plugin-spec/tools/validate.py chordsstrip
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JavaScript syntax
+        run: node --check chordsstrip/screen.js
+
+      - name: Run runtime regression tests
+        run: node --test chordsstrip/tests/runtime.test.js
