@@ -273,6 +273,24 @@ function resolveStringMirror(highwayApi = window.highway) {
 }
 
 /**
+ * Prefer the canonical chord name, then the chart's display label.
+ * Some feedpaks leave `name` empty while still providing a useful
+ * `displayName` (commonly for arpeggiated chord templates).
+ */
+function resolveChordTemplateLabel(template, chordId) {
+    for (const candidate of [template?.name, template?.displayName]) {
+        if (typeof candidate === 'string' && candidate.trim()) {
+            return candidate.trim();
+        }
+    }
+    return `Chord ${chordId}`;
+}
+
+function chordsButtonLabel(enabled) {
+    return `Chords: ${enabled ? 'on' : 'off'}`;
+}
+
+/**
  * Draw one compact chord diagram card, including title, nut/fret grid,
  * open/muted markers, fretted dots, finger labels, and a barre hint.
  */
@@ -788,9 +806,8 @@ function _chCollectChordSummary(highwayApi) {
     for (const chord of chords) {
         if (!chord) continue;
         const tpl = chordTemplates[chord.id] ?? chordTemplates[Number(chord.id)];
-        const name = (tpl && typeof tpl.name === 'string' && tpl.name.trim())
-            ? tpl.name.trim()
-            : `Chord ${chord.id}`;
+        const name = resolveChordTemplateLabel(tpl, chord.id);
+        if (name.startsWith('Chord ')) continue;
         const key = tpl ? ('tpl:' + String(chord.id)) : ('name:' + name);
         if (!counts.has(key)) {
             const frets = Array.isArray(tpl?.frets) ? tpl.frets.slice() : [];
@@ -1600,7 +1617,9 @@ function _chInjectButton() {
 function _chApplyButtonState(btn, compact = false, enabled = _chEnabled) {
     if (!btn) return;
 
-    btn.textContent = compact ? 'Chords' : (enabled ? 'Chords on' : 'Chords');
+    btn.textContent = chordsButtonLabel(enabled);
+    btn.title = enabled ? 'Hide chords overlay' : 'Show chords overlay';
+    btn.setAttribute('aria-pressed', String(enabled));
     if (compact) {
         btn.style.cssText =
             'padding:2px 8px;border-radius:4px;font-size:10px;' +
@@ -2338,7 +2357,7 @@ function drawChordBoxes(
     let lastChordName = null;
     for (const ch of visible) {
         const template = chordTemplates[ch.id] ?? chordTemplates[Number(ch.id)];
-        const chordName = (template && template.name) || `Chord ${ch.id}`;
+        const chordName = resolveChordTemplateLabel(template, ch.id);
         if (chordName !== lastChordName) {
             unique.push(ch);
             lastChordName = chordName;
@@ -2363,7 +2382,7 @@ function drawChordBoxes(
         const template = chordTemplates[ch.id] ?? chordTemplates[Number(ch.id)];
         if (!template) continue;
 
-        const chordName = template.name || `Chord ${ch.id}`;
+        const chordName = resolveChordTemplateLabel(template, ch.id);
         const frets = Array.isArray(template.frets) ? template.frets : [];
         const fingers = Array.isArray(template.fingers) ? template.fingers : [];
 

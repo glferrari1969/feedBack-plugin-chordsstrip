@@ -18,7 +18,7 @@ Requires FeedBack **0.3.0-alpha.1 or newer**. The plugin uses the v3 player-cont
 - **Summary panel** — a Summary button on the strip opens a panel listing chords found in the current arrangement
 - **Print summary** — a Print button in the Summary panel opens a print-friendly sheet with song header metadata and chord diagrams
 - **Main player and split screen** — supports the standard player and individual split-screen panels
-- **Toggle on/off** — provides a Chords control in the FeedBack player plugin controls
+- **Toggle on/off** — provides an explicit `Chords: on` / `Chords: off` control in the FeedBack player plugin controls
 - **Persistent preference** — remembers whether the overlay is enabled
 
 ## Installation

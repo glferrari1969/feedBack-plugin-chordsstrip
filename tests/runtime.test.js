@@ -6,6 +6,15 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'screen.js'), 'utf8');
 
+function sourceWithTestExports() {
+    const marker = '\n})();';
+    const index = source.lastIndexOf(marker);
+    assert.notEqual(index, -1);
+    return source.slice(0, index)
+        + '\nwindow.__chordsStripTest = { resolveChordTemplateLabel, chordsButtonLabel, _chCollectChordSummary };'
+        + source.slice(index);
+}
+
 function makeHarness() {
     const domReady = new Set();
     const windowEvents = new Map();
@@ -102,4 +111,35 @@ test('rehydration preserves wrapper chains and does not wrap playSong', () => {
     const initWrapper = api.init;
     vm.runInContext(source, harness.context);
     assert.equal(api.init, initWrapper);
+});
+
+test('chord labels fall back to displayName and toggles expose their state', () => {
+    const harness = makeHarness();
+    vm.runInContext(sourceWithTestExports(), harness.context);
+    const helpers = harness.window.__chordsStripTest;
+
+    assert.equal(
+        helpers.resolveChordTemplateLabel({ name: '', displayName: 'Emin-arp' }, 4),
+        'Emin-arp',
+    );
+    assert.equal(
+        helpers.resolveChordTemplateLabel({ name: ' B7 ', displayName: 'ignored' }, 5),
+        'B7',
+    );
+    assert.equal(helpers.resolveChordTemplateLabel({}, 7), 'Chord 7');
+    assert.equal(helpers.chordsButtonLabel(true), 'Chords: on');
+    assert.equal(helpers.chordsButtonLabel(false), 'Chords: off');
+
+    const summary = helpers._chCollectChordSummary({
+        getFilteredChords: () => [{ id: 1 }, { id: 1 }, { id: 2 }],
+        getChordTemplates: () => [
+            null,
+            { name: '', displayName: 'Emin-arp', frets: [0, 2, 2, 0, 0, 0] },
+            { name: '', displayName: '', frets: [0, 0, 0, 0, 0, 0] },
+        ],
+        getStringCount: () => 6,
+    });
+    assert.equal(summary.length, 1);
+    assert.equal(summary[0].name, 'Emin-arp');
+    assert.equal(summary[0].count, 2);
 });
